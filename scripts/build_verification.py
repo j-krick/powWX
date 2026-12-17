@@ -49,7 +49,8 @@ FL_MAX_HALFWIDTH_M = 500            # drop estimates whose ±band is wider than 
 # measurement noise, not the lapse rate changing with height, so a long
 # extrapolation can pass the band filter yet still be shaky — cap it independently.
 FL_EXTRAP_ABOVE_M = 700             # max metres above the top station (1150 m)
-FL_EXTRAP_BELOW_M = 500             # max metres below the bottom station (740 m)
+FL_LIVE_DAYS = 3                    # live station-58 fetch to top up the log's recent gap
+FL_EXTRAP_BELOW_M = 500            # max metres below the bottom station (740 m)
 FL_MODELS = ["gfs_seamless", "icon_global"]  # the only models with freezing_level_height
 
 
@@ -264,16 +265,40 @@ def _snow_block(lid: str) -> tuple[dict | None, dict | None]:
     return block, live
 
 
+def _live_temperatures() -> dict[str, list[dict]]:
+    """Best-effort live temperature records per station (appended after the log, so
+    on a duplicate hour the live value wins in ``observations_frame``). A station
+    whose fetch fails is simply absent — the log alone is still used."""
+    from powwx import observations as obs
+
+    out: dict[str, list[dict]] = {}
+    for loc, fetch in (("station_58", lambda: obs.fetch_station_58(days=FL_LIVE_DAYS)),
+                       ("pow_o_meter", obs.fetch_powometer_v1)):
+        try:
+            out[loc] = [r for r in fetch() if r["variable"] == "temperature_2m"]
+        except Exception as exc:  # noqa: BLE001 - the log is the fallback
+            print(f"WARNING: live {loc} temperature fetch failed: {exc}", file=sys.stderr)
+    return out
+
+
 def _freezing_level_block(labels) -> tuple[dict | None, dict | None]:
     """Two-station observed freezing-level estimate: a recent interp-regime series
     (the product) and an interp-regime cross-check of model freezing_level_height
     against the estimate (a consistency check, NOT ground-truth verification).
 
     Needs both stations; if either can't be read the block is skipped, so a missing
-    station degrades the page instead of failing the build."""
+    station degrades the page instead of failing the build.
+
+    The log is topped up with a live fetch of both stations: the log is only
+    refreshed 4x/day and powOmeter publishes hours late, so log-only left the most
+    recent hours unpaired (the top station's log ended before the bottom's) and the
+    estimate missing right when the page's live temperature panels showed it."""
+    live = _live_temperatures()
     try:
-        top = ver.observations_frame(_obs_records("pow_o_meter", "temperature_2m"))
-        bottom = ver.observations_frame(_obs_records("station_58", "temperature_2m"))
+        top = ver.observations_frame(
+            _obs_records("pow_o_meter", "temperature_2m") + live.get("pow_o_meter", []))
+        bottom = ver.observations_frame(
+            _obs_records("station_58", "temperature_2m") + live.get("station_58", []))
     except Exception as exc:  # noqa: BLE001 - one station shouldn't sink the build
         print(f"WARNING: freezing-level estimate skipped: {exc}", file=sys.stderr)
         return None, None

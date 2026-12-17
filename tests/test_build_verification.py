@@ -42,6 +42,7 @@ def _obs_log(data_dir, *, location, variable):
 
 def test_build_writes_all_outputs_when_a_station_fetch_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(bv.obs_logger, "load_observation_log", _obs_log)
+    monkeypatch.setattr(bv, "_live_temperatures", lambda: {})
     monkeypatch.setattr(bv.ver, "load_forecast_log",
                         lambda data_dir, *, variable, location: _synthetic_forecasts(location, variable))
 
@@ -67,3 +68,29 @@ def test_live_blend_stops_where_the_band_ends(monkeypatch):
     out = bv._live_blend_series(fc, pd.DataFrame({"x": [1]}), {0: (-1.0, 1.0), 1: (-2.0, 2.0)})
     assert out["values"] == [1.0, 2.0]
     assert out["lower"] == [0.0, 0.0] and out["upper"] == [2.0, 4.0]
+
+
+def _temp_records(location, times, value):
+    return [{"location": location, "variable": "temperature_2m",
+             "time": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "value": value} for t in times]
+
+
+def test_freezing_level_uses_live_obs_past_the_end_of_the_log(monkeypatch):
+    """Top station's log ends before the bottom turns positive (powOmeter publishes
+    late); a live fetch fills the gap, so the estimate covers the latest hours."""
+    early = pd.date_range("2026-12-17T00:00Z", periods=10, freq="h")
+    late = pd.date_range("2026-12-17T10:00Z", periods=8, freq="h")
+    log = {"station_58": _temp_records("station_58", early.append(late), 1.0),
+           "pow_o_meter": _temp_records("pow_o_meter", early, -1.0)}   # log stops at 09Z
+    monkeypatch.setattr(bv, "_obs_records", lambda loc, var: list(log[loc]))
+    monkeypatch.setattr(bv.ver, "load_forecast_log", lambda *a, **k: pd.DataFrame())
+
+    monkeypatch.setattr(bv, "_live_temperatures", lambda: {})
+    product, _ = bv._freezing_level_block({})
+    assert product["times"][-1] == "2026-12-17T09:00Z"     # log only: stale
+
+    monkeypatch.setattr(bv, "_live_temperatures",
+                        lambda: {"pow_o_meter": _temp_records("pow_o_meter", late, -1.0)})
+    product, _ = bv._freezing_level_block({})
+    assert product["times"][-1] == "2026-12-17T17:00Z"     # live top-up: current
+    assert product["h0"][-1] == 945 and product["regime"][-1] == "interp"
